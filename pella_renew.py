@@ -1,312 +1,287 @@
-#!/usr/bin/env python3
-"""Pella.app 免费服务器自动续期。
-
-流程：登录面板 -> 打开服务器详情页 -> 领取所有可用的 "Claim 16 Hours" 链接
-（每条 +16 小时，每天刷新两条）-> 读新的剩余有效期 -> 点 RESTART 重启一次
-（领完不重启节点不恢复；面板上没有一键 Redeploy，New Deploy 要重新传 zip，
-RESTART 即等效操作）-> TG 通知。
-环境变量：PELLA_EMAIL / PELLA_PASSWORD / TG_BOT_TOKEN / TG_CHAT_ID / SERVER_URL
+# -*- coding: utf-8 -*-
 """
-import asyncio
+pella.app 免费服务器自动续期（纯 HTTP 版，2027-01 改版适配）
+
+背景：pella.app 前端已从「Clerk 两步登录（邮箱 → Continue → 密码）」改成「单页表单（email + password → Log in）」，
+      服务器页也从 `Your server expires in…` / `Claim 16 Hours` 改成 `Expires in …` / `Claimed`。
+      旧的 pyppeteer + 选择器脚本全部失配（卡在“找不到 Continue 按钮”）。
+
+本脚本不再用浏览器，全程走接口：
+  1) 登录：POST https://clerk.pella.app/v1/client/sign_ins?_clerk_js_version=5.128.3
+           form: identifier / password，必须带 Origin: https://www.pella.app
+  2) 激活会话 + 取 JWT：/v1/client/sessions/{sid}/touch → /v1/client/sessions/{sid}/tokens
+  3) 服务器列表：GET https://api.pella.app/user/servers （Authorization: Bearer <jwt>）
+     返回里直接带 expiry 与每天两条 renew_links（含 claimed 标记）
+  4) 领取：POST https://api.pella.app/server/renew?id=<renew链接里的32位id>  每次 +16 小时
+
+环境变量：
+  PELLA_EMAIL      必填
+  PELLA_PASSWORD   必填
+  PELLA_SERVER_ID  可选，只续指定服务器；不填则续该账号下所有 free 服务器
+  TG_BOT_TOKEN     可选，失败/成功通知
+  TG_CHAT_ID       可选
+
+退出码：0 = 正常（含“今天已经领完了”）；1 = 出错（Actions 会标红，便于发现问题）
+"""
+
 import os
-import re
 import sys
+import time
+import datetime as dt
 
 import requests
 
-PELLA_EMAIL = os.environ.get("PELLA_EMAIL", "")
-PELLA_PASSWORD = os.environ.get("PELLA_PASSWORD", "")
-TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "")
-TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "")
-SERVER_URL = os.environ.get(
-    "SERVER_URL", "https://www.pella.app/server/530d0f6100af4a75b5a3ffc56e624284"
-)
-LOGIN_URL = "https://www.pella.app/login"
+CLERK_BASE = "https://clerk.pella.app"
+API_BASE = "https://api.pella.app"
+WEB_BASE = "https://www.pella.app"
+CLERK_JS = "5.128.3"          # 页面上 clerk-js 版本，站点升级后可忽略差异
+TIMEOUT = 30
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+EMAIL = os.environ.get("PELLA_EMAIL", "").strip()
+PASSWORD = os.environ.get("PELLA_PASSWORD", "")          # 注意：末尾的点是密码的一部分，不要 strip
+ONLY_SERVER = os.environ.get("PELLA_SERVER_ID", "").strip()
+TG_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_CHAT = os.environ.get("TG_CHAT_ID", "").strip()
+
+DRY_RUN = "--dry-run" in sys.argv
 
 
-def short_expiry(s):
-    m = re.search(r"expires in ([0-9A-Z ]+?)\.", s or "")
-    if not m:
-        return s or "未读到"
-    return re.sub(r"(\d+)D", r"\1天", re.sub(r"(\d+)H", r"\1小时", re.sub(r"(\d+)M", r"\1分钟", m.group(1))))
+def log(msg):
+    print(f"[{dt.datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def tg_send(text):
-    if not TG_BOT_TOKEN or not TG_CHAT_ID:
-        print("TG 未配置，跳过通知")
+    if not (TG_TOKEN and TG_CHAT):
         return
     try:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-            json={"chat_id": TG_CHAT_ID, "text": text},
-            timeout=20,
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            data={"chat_id": TG_CHAT, "text": text, "disable_web_page_preview": "true"},
+            timeout=15,
         )
-        print("TG 通知状态:", r.status_code, r.text[:200])
     except Exception as e:
-        print("TG 通知失败:", e)
+        log(f"Telegram 通知失败（忽略）：{e}")
 
 
-JS_FIND_EMAIL = """() => {
-    const cands = [
-        "input[placeholder*='email' i]",
-        "input[placeholder*='Email']",
-        "input[name='identifier']",
-        "input[name='email']",
-        "input[type='email']",
-        "input[aria-label*='Email' i]",
-    ];
-    for (const sel of cands) {
-        const el = document.querySelector(sel);
-        if (el && el.offsetParent !== null) return el;
+def base_headers(referer=None):
+    h = {
+        "Origin": WEB_BASE,
+        "Referer": referer or f"{WEB_BASE}/login",
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
     }
-    return null;
-}"""
-
-JS_FIND_PASSWORD = """() => {
-    const el = document.querySelector("input[type='password']");
-    if (el && el.offsetParent !== null) return el;
-    return null;
-}"""
-
-JS_FIND_BUTTON = """(label) => {
-    const btns = [...document.querySelectorAll("button")].filter(b => b.offsetParent !== null);
-    const exact = btns.find(b => b.textContent.trim() === label);
-    if (exact) return exact;
-    const starts = btns.find(b => {
-        const t = b.textContent.trim();
-        return t.startsWith(label) && !t.includes("with Google");
-    });
-    return starts || null;
-}"""
-
-JS_EXPIRY = """() => {
-    const m = document.body.innerText.match(/Your server expires in[^\\n]*/i);
-    return m ? m[0].trim() : "";
-}"""
-
-JS_CLAIM_LINKS = """() => {
-    const links = [...document.querySelectorAll("a")].filter(a =>
-        a.offsetParent !== null && a.textContent.includes("Claim 16 Hours")
-    );
-    return links.map(a => a.getAttribute("href")).filter(Boolean);
-}"""
+    return h
 
 
-async def find_handle(page, js, arg=None):
-    """用 JS 找元素，返回 ElementHandle 或 None。"""
-    handle = await page.evaluateHandle(js, arg) if arg is not None else await page.evaluateHandle(js)
-    element = handle.asElement()
-    if element is None:
-        await handle.dispose()
-        return None
-    return element
+# ---------------------------------------------------------------- 登录
+def login(session):
+    """返回 (session_id, jwt)。纯接口登录，无需浏览器 / 无需 Turnstile。"""
+    url = f"{CLERK_BASE}/v1/client/sign_ins?_clerk_js_version={CLERK_JS}"
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            r = session.post(url, data={"identifier": EMAIL, "password": PASSWORD},
+                             headers=base_headers(), timeout=TIMEOUT)
+        except Exception as e:
+            last_err = f"网络异常：{e}"
+            log(f"登录第 {attempt} 次请求失败：{e}")
+            time.sleep(3 * attempt)
+            continue
+
+        if r.status_code != 200:
+            try:
+                err = r.json().get("errors", [{}])[0].get("long_message", r.text[:200])
+            except Exception:
+                err = r.text[:200]
+            last_err = f"HTTP {r.status_code} {err}"
+            log(f"登录第 {attempt} 次失败：{last_err}")
+            # 4xx 是账号/密码类问题，重试无意义且可能触发风控，直接放弃
+            if 400 <= r.status_code < 500:
+                raise RuntimeError(f"登录失败：{last_err}")
+            time.sleep(3 * attempt)
+            continue
+
+        data = r.json()
+        resp = data.get("response", {})
+        sid = resp.get("created_session_id")
+        status = resp.get("status")
+        if not sid:
+            last_err = f"未拿到 session（status={status}，可能需要验证码/二次验证）"
+            log(f"登录第 {attempt} 次失败：{last_err}")
+            time.sleep(3 * attempt)
+            continue
+
+        # 激活会话
+        session.post(f"{CLERK_BASE}/v1/client/sessions/{sid}/touch?_clerk_js_version={CLERK_JS}",
+                     headers=base_headers(), timeout=TIMEOUT)
+
+        # 取 JWT
+        t = session.post(f"{CLERK_BASE}/v1/client/sessions/{sid}/tokens?_clerk_js_version={CLERK_JS}",
+                         headers=base_headers(), timeout=TIMEOUT)
+        if t.status_code != 200 or not t.json().get("jwt"):
+            last_err = f"取 token 失败：HTTP {t.status_code} {t.text[:200]}"
+            log(last_err)
+            time.sleep(3 * attempt)
+            continue
+
+        log(f"登录成功（session {sid[:12]}…，第 {attempt} 次尝试）")
+        return sid, t.json()["jwt"]
+
+    raise RuntimeError(f"登录最终失败：{last_err}")
 
 
-async def wait_for(page, js, timeout=30000, poll=1000):
-    """轮询 JS 直到返回真值，返回该值；超时返回 None。"""
-    waited = 0
-    while waited < timeout:
-        val = await page.evaluate(js)
-        if val:
-            return val
-        await asyncio.sleep(poll / 1000)
-        waited += poll
-    return None
+# ---------------------------------------------------------------- 接口
+def api(session, jwt, method, path, **kw):
+    h = base_headers(f"{WEB_BASE}/home")
+    h["Authorization"] = f"Bearer {jwt}"
+    r = session.request(method, f"{API_BASE}{path}", headers=h, timeout=TIMEOUT, **kw)
+    return r
 
 
-JS_FIELD_LEN = """(kind) => {
-    if (kind === 'email') {
-        const cands = [...document.querySelectorAll('input')].filter(i => i.offsetParent !== null);
-        const el = cands.find(i =>
-            (i.placeholder && /email/i.test(i.placeholder)) ||
-            (i.name && /identifier|email/i.test(i.name)) ||
-            (i.type === 'email')
-        );
-        return el ? el.value.length : -1;
-    }
-    const el = [...document.querySelectorAll("input[type='password']")].find(i => i.offsetParent !== null);
-    return el ? el.value.length : -1;
-}"""
+def fetch_servers(session, jwt):
+    r = api(session, jwt, "GET", "/user/servers")
+    if r.status_code != 200:
+        raise RuntimeError(f"拉服务器列表失败：HTTP {r.status_code} {r.text[:200]}")
+    return r.json().get("servers", [])
 
 
-async def type_robust(page, kind, value):
-    """点进输入框后用真实键盘事件逐字输入（确保 React 状态同步），
-    填完核对字符数，丢字符就清空重输，最多 3 次。返回最终字符数。"""
-    find_js = JS_FIND_EMAIL if kind == "email" else JS_FIND_PASSWORD
-    length = -1
-    for attempt in range(3):
-        el = await find_handle(page, find_js)
-        if not el:
-            return -1
-        await el.click()
-        await asyncio.sleep(0.3)
-        await page.keyboard.down("Control")
-        await page.keyboard.press("KeyA")
-        await page.keyboard.up("Control")
-        await page.keyboard.press("Backspace")
-        await page.keyboard.type(value, {"delay": 50})
-        await asyncio.sleep(0.5)
-        length = await page.evaluate(JS_FIELD_LEN, kind)
-        print(f"{kind} 填入后字符数: {length} 期望: {len(value)} (尝试 {attempt + 1})")
-        if length == len(value):
-            return length
-    return length
-
-
-async def main():
-    from pyppeteer import launch
-
-    if not PELLA_EMAIL or not PELLA_PASSWORD:
-        print("缺少 PELLA_EMAIL 或 PELLA_PASSWORD")
-        sys.exit(2)
-
-    browser = await launch(
-        headless=True,
-        args=[
-            "--no-sandbox",
-            "--disable-setuid-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--window-size=1280,900",
-        ],
-    )
-    page = await browser.newPage()
-    await page.setViewport({"width": 1280, "height": 900})
-    claimed = 0
-    expiry_before = ""
-    expiry_after = ""
+def parse_expiry(s):
+    """'18:55:20 04/01/2027' → datetime（DD/MM/YYYY）"""
     try:
-        # ---- 登录（Clerk 多步：邮箱 -> Continue -> 密码 -> Continue/Sign in）----
-        print("打开登录页", LOGIN_URL)
-        await page.goto(LOGIN_URL, {"waitUntil": "networkidle2", "timeout": 60000})
-        await asyncio.sleep(2)
-        email_len = await type_robust(page, "email", PELLA_EMAIL)
-        if email_len < 0:
-            print("找不到邮箱输入框")
-            await page.screenshot({"path": "login_fail.png"})
-            tg_send("Pella 续期失败：登录页找不到邮箱输入框（页面可能变了）。")
-            sys.exit(1)
-        if email_len != len(PELLA_EMAIL):
-            print("邮箱未完整填入")
-            await page.screenshot({"path": "login_fail.png"})
-            tg_send("Pella 续期失败：邮箱框未完整填入。")
-            sys.exit(1)
-        cont = await find_handle(page, JS_FIND_BUTTON, "Continue")
-        if not cont:
-            print("找不到 Continue 按钮")
-            sys.exit(1)
-        await cont.click()
-        print("已点 Continue，等密码框...")
-        pwd_ready = await wait_for(
-            page,
-            "() => { const el = document.querySelector(\"input[type='password']\");"
-            " return !!(el && el.offsetParent !== null); }",
-            timeout=30000,
-        )
-        if not pwd_ready:
-            print("点 Continue 后 30 秒未出现密码框")
-            await page.screenshot({"path": "login_fail.png"})
-            tg_send("Pella 续期失败：点 Continue 后未出现密码框。")
-            sys.exit(1)
-        pwd_len = await type_robust(page, "password", PELLA_PASSWORD)
-        if pwd_len != len(PELLA_PASSWORD):
-            print("密码未完整填入")
-            await page.screenshot({"path": "login_fail.png"})
-            tg_send("Pella 续期失败：密码框未完整填入。")
-            sys.exit(1)
-        submit = await find_handle(page, JS_FIND_BUTTON, "Continue")
-        if not submit:
-            submit = await find_handle(page, JS_FIND_BUTTON, "Sign in")
-        if not submit:
-            print("找不到提交按钮")
-            sys.exit(1)
-        await submit.click()
-        print("已提交登录，等跳转...")
-        for _ in range(30):
-            url = page.url
-            if "/login" not in url:
-                break
-            await asyncio.sleep(1)
-        if "/login" in page.url:
-            print("登录后仍停留在登录页，登录失败，当前 URL:", page.url)
-            err_text = await page.evaluate(
-                "() => document.body.innerText.slice(0, 800)"
-            )
-            print("登录页可见文字:", err_text)
-            await page.screenshot({"path": "login_fail.png"})
-            tg_send("🇺🇸 Pella 续期通知\n❌ 续期失败：登录未成功（仍停留在登录页），请检查账号密码。")
-            sys.exit(1)
-        print("登录成功，当前 URL:", page.url)
+        return dt.datetime.strptime(s, "%H:%M:%S %d/%m/%Y")
+    except Exception:
+        return None
 
-        # ---- 服务器详情页：读剩余时间，找可领取的链接 ----
-        print("打开服务器页", SERVER_URL)
-        await page.goto(SERVER_URL, {"waitUntil": "networkidle2", "timeout": 60000})
-        await asyncio.sleep(3)
-        expiry_before = await page.evaluate(JS_EXPIRY) or ""
-        print("领取前剩余时间:", expiry_before)
-        links = await page.evaluate(JS_CLAIM_LINKS)
-        print("找到可领取的链接:", len(links), links)
-        if not links:
-            msg = (
-                "🇺🇸 Pella 续期通知\n"
-                "⏳ 暂无可领取的链接（两条都已领过或未刷新）\n"
-                f"⏱ 剩余时间：{short_expiry(expiry_before)}\n"
-                "🖥️ 服务器 pella-node 仍在运行，下次定时再试。"
-            )
-            print(msg)
-            tg_send(msg)
-            return
 
-        # ---- 逐条领取 ----
-        for href in links:
-            url = href if href.startswith("http") else "https://www.pella.app" + href
-            print("领取:", url)
-            await page.goto(url, {"waitUntil": "networkidle2", "timeout": 60000})
-            ok = await wait_for(
-                page,
-                "() => document.body.innerText.includes('Server renewed succesfully')",
-                timeout=30000,
-            )
-            if ok:
-                claimed += 1
-                print("领取成功 +16h")
-            else:
-                txt = (await page.evaluate("() => document.body.innerText"))[:300]
-                print("领取未确认成功，页面文字:", txt)
+def remain_text(exp):
+    if not exp:
+        return "未知"
+    delta = exp - dt.datetime.now()
+    total = int(delta.total_seconds())
+    if total <= 0:
+        return "已过期"
+    d, rem = divmod(total, 86400)
+    h, rem2 = divmod(rem, 3600)
+    m = rem2 // 60
+    return f"{d}天{h}小时{m}分"
 
-        # ---- 回详情页读新的剩余时间 ----
-        await page.goto(SERVER_URL, {"waitUntil": "networkidle2", "timeout": 60000})
-        await asyncio.sleep(3)
-        expiry_after = await page.evaluate(JS_EXPIRY) or ""
-        print("领取后剩余时间:", expiry_after)
 
-        # ---- 领完点 RESTART 重启一次，否则节点不恢复 ----
-        restarted = False
-        restart_note = ""
-        if claimed > 0:
-            restart_btn = await find_handle(page, JS_FIND_BUTTON, "RESTART")
-            if restart_btn:
-                await restart_btn.click()
-                print("已点 RESTART，等 60 秒让服务器恢复...")
-                await asyncio.sleep(60)
-                restarted = True
-                restart_note = "🔄 已点 RESTART，节点重启恢复中。"
-            else:
-                print("没找到 RESTART 按钮，未重启")
-                restart_note = "⚠️ 没找到 RESTART 按钮，节点可能仍需手动重启。"
+def renew_id_of(link_url):
+    return link_url.rstrip("/").rsplit("/", 1)[-1]
 
-        msg = (
-            "🇺🇸 Pella 续期通知\n"
-            f"✅ 续期成功：领取 {claimed} 条链接（每条 +16 小时）\n"
-            f"⏱ 剩余时间：{short_expiry(expiry_before)} → {short_expiry(expiry_after)}\n"
-            f"{restart_note}\n"
-            "🖥️ 服务器 pella-node 仍在运行。"
-        )
-        print(msg)
-        tg_send(msg)
-    finally:
-        await browser.close()
+
+# ---------------------------------------------------------------- 主流程
+def process_server(session, jwt, server):
+    sid = server.get("id", "")
+    name = server.get("name") or "Unnamed"
+    tier = server.get("tier") or "?"
+    status = server.get("status") or "?"
+    exp = parse_expiry(server.get("expiry", ""))
+    links = server.get("renew_links") or []
+    pending = [x for x in links if not x.get("claimed")]
+
+    log(f"服务器 {name}（{sid[:8]}… / {tier} / {status}）到期：{server.get('expiry')} → 剩余 {remain_text(exp)}")
+    log(f"  今日续期链接 {len(links)} 条，未领取 {len(pending)} 条")
+
+    if tier != "free":
+        log("  非 free 方案，跳过")
+        return 0, 0
+
+    claimed_n = 0
+    for x in pending:
+        rid = renew_id_of(x.get("link", ""))
+        if DRY_RUN:
+            log(f"  [dry-run] 将领取 {rid[:8]}…（+{x.get('reward', 0)}h）")
+            continue
+        ok = False
+        for attempt in range(1, 4):
+            try:
+                resp = api(session, jwt, "POST", f"/server/renew?id={rid}")
+                if resp.status_code == 200:
+                    log(f"  领取 {rid[:8]}… 成功（+{x.get('reward', 0)}h）：{resp.text[:120]}")
+                    ok = True
+                    claimed_n += 1
+                    break
+                log(f"  领取 {rid[:8]}… 第 {attempt} 次失败：HTTP {resp.status_code} {resp.text[:160]}")
+            except Exception as e:
+                log(f"  领取 {rid[:8]}… 第 {attempt} 次异常：{e}")
+            time.sleep(2 * attempt)
+        if not ok:
+            log(f"  领取 {rid[:8]}… 最终失败")
+        time.sleep(1)
+
+    # 领完复查
+    if claimed_n and not DRY_RUN:
+        try:
+            fresh = [s for s in fetch_servers(session, jwt) if s.get("id") == sid]
+            if fresh:
+                f = fresh[0]
+                nexp = parse_expiry(f.get("expiry", ""))
+                log(f"  续期后到期：{f.get('expiry')} → 剩余 {remain_text(nexp)}")
+        except Exception as e:
+            log(f"  复查失败（忽略）：{e}")
+
+    return len(pending), claimed_n
+
+
+def main():
+    if not EMAIL or not PASSWORD:
+        log("缺少 PELLA_EMAIL / PELLA_PASSWORD 环境变量")
+        return 1
+
+    session = requests.Session()
+    session.headers.update({"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"})
+
+    try:
+        sid_session, jwt = login(session)
+    except Exception as e:
+        log(str(e))
+        tg_send(f"❌ pella 续期失败：登录失败\n{e}")
+        return 1
+
+    try:
+        servers = fetch_servers(session, jwt)
+    except Exception as e:
+        log(str(e))
+        tg_send(f"❌ pella 续期失败：读服务器列表失败\n{e}")
+        return 1
+
+    if ONLY_SERVER:
+        servers = [s for s in servers if s.get("id") == ONLY_SERVER]
+    if not servers:
+        log("账号下没有匹配的服务器")
+        tg_send("⚠️ pella 续期：账号下没找到服务器")
+        return 1
+
+    total_pending = total_claimed = 0
+    for s in servers:
+        try:
+            p, c = process_server(session, jwt, s)
+            total_pending += p
+            total_claimed += c
+        except Exception as e:
+            log(f"处理服务器 {s.get('name')} 出错：{e}")
+
+    log("=" * 46)
+    if total_pending == 0:
+        log("今天两条续期链接都已领过，无需操作（正常）")
+    elif DRY_RUN:
+        log(f"[dry-run] 共 {total_pending} 条待领，未实际执行")
+    else:
+        log(f"本次领取 {total_claimed}/{total_pending} 条，每条 +16h")
+
+    if not DRY_RUN:
+        if total_pending and total_claimed == 0:
+            tg_send("❌ pella 续期：有可领链接但全部领取失败，请检查")
+            return 1
+        exp_txt = "；".join(
+            f"{s.get('name') or 'Unnamed'}：{s.get('expiry')}" for s in servers)
+        tg_send(f"✅ pella 续期完成\n领取 {total_claimed} 条（+16h/条）\n{exp_txt}")
+
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.get_event_loop().run_until_complete(main())
+    sys.exit(main())
